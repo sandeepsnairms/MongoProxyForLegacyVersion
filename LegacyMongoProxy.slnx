@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/LegacyMongoProxy.Core/LegacyMongoProxy.Core.csproj" />
+    <Project Path="src/LegacyMongoProxy/LegacyMongoProxy.csproj" />
+  </Folder>
+  <Folder Name="/test/">
+    <Project Path="test/LegacyMongoProxy.Tests/LegacyMongoProxy.Tests.csproj" />
+  </Folder>
+</Solution>

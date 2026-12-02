@@ -1,0 +1,8 @@
+**/bin
+**/obj
+.git
+.copilot
+TestResults
+artifacts
+**/*.pfx
+**/*.key
