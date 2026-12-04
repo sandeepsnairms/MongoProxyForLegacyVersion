@@ -79,7 +79,13 @@ public static class CommandValidator
                 Fields(command, name, "$db", "filter", "cursor", "nameOnly", "authorizedCollections");
                 Integer(command[name], name, 1, 1);
                 if (command.TryGetValue("filter", out BsonValue? collectionFilter))
+                {
                     Filter(Document(collectionFilter, "filter"), 0, backendWireVersion);
+                    BsonDocument requested = collectionFilter.AsBsonDocument;
+                    if (backendWireVersion == 2 && requested.ElementCount != 0 &&
+                        (requested.ElementCount != 1 || !requested.TryGetValue("name", out BsonValue? exact) || !exact.IsString))
+                        throw MongoError.Unsupported("MongoDB 2.6 listCollections filters other than exact name equality");
+                }
                 foreach (string option in new[] { "nameOnly", "authorizedCollections" })
                 {
                     if (!command.Contains(option)) continue;
@@ -122,6 +128,8 @@ public static class CommandValidator
                     }
                 foreach (string option in new[] { "skip", "limit", "batchSize" })
                     if (command.Contains(option)) Integer(command[option], option, 0, option == "batchSize" ? int.MaxValue : long.MaxValue);
+                if (backendWireVersion < 4 && command.Contains("skip"))
+                    Integer(command["skip"], "legacy skip", 0, int.MaxValue);
                 if (command.Contains("singleBatch") && !command["singleBatch"].IsBoolean)
                     throw MongoError.Invalid("singleBatch must be boolean.");
                 if (command.Contains("noCursorTimeout") && command["noCursorTimeout"] != BsonBoolean.False)
@@ -145,6 +153,8 @@ public static class CommandValidator
                     BsonDocument stage = Document(value, "pipeline stage");
                     if (stage.ElementCount != 1 || stage.GetElement(0).Name != "$sample")
                         throw MongoError.Unsupported("aggregation other than $sample stages or the CountDocuments pipeline");
+                    if (backendWireVersion < 4)
+                        throw MongoError.Unsupported("$sample before MongoDB 3.2");
                     BsonDocument sample = Document(stage["$sample"], "$sample");
                     Fields(sample, "size");
                     Integer(sample.GetValue("size", BsonNull.Value), "$sample.size", 0);
@@ -297,6 +307,8 @@ public static class CommandValidator
         long code;
         if (value.IsString)
         {
+            if (backendWireVersion < 4)
+                throw MongoError.Unsupported("string $type aliases before MongoDB 3.2; use a numeric BSON type code");
             if (value.AsString == "number") return;
             code = value.AsString switch
             {

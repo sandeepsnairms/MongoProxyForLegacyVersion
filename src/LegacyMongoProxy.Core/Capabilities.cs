@@ -11,7 +11,8 @@ public sealed record Capabilities(int BackendWireVersion, int MaxBsonBytes, int 
     {
         if (!Wire.IsOk(reply)) throw new MongoError(6, "HostUnreachable", "Backend isMaster discovery failed.");
         int wire = reply.GetValue("maxWireVersion", -1).ToInt32();
-        if (wire is not (4 or 5 or 6)) throw MongoError.Unsupported("backends other than MongoDB 3.2, 3.4 and 3.6");
+        if (wire is not (2 or 3 or 4 or 5 or 6))
+            throw MongoError.Unsupported("backends other than MongoDB 2.6, 3.0, 3.2, 3.4 and 3.6");
         if (reply.Contains("setName") || reply.GetValue("msg", "") == "isdbgrid" ||
             !reply.GetValue("ismaster", false).ToBoolean())
             throw MongoError.Unsupported("replica sets, secondary endpoints and mongos; configure one standalone backend");
@@ -38,18 +39,22 @@ public sealed record Capabilities(int BackendWireVersion, int MaxBsonBytes, int 
         { "saslSupportedMechs", new BsonArray { "SCRAM-SHA-1" }, negotiateMechanism }
     };
 
-    public BsonDocument FrontendBuildInfo() => new()
+    public BsonDocument FrontendBuildInfo(BsonDocument native)
     {
-        { "ok", 1.0 },
-        { "version", BackendWireVersion == 6 ? "3.6.0" : "3.4.0" },
-        { "versionArray", new BsonArray { 3, BackendWireVersion == 6 ? 6 : 4, 0, 0 } },
-        { "proxyCompatibility", new BsonDocument
-            {
-                { "reportedVersionIsSynthetic", true },
-                { "backendWireVersion", BackendWireVersion },
-                { "frontendWireVersion", FrontendWireVersion },
-                { "readOnly", true }
-            }
-        }
-    };
+        if (!Wire.IsOk(native)) return native;
+        if (!native.TryGetValue("version", out BsonValue? version) || !version.IsString ||
+            string.IsNullOrWhiteSpace(version.AsString) ||
+            !native.TryGetValue("versionArray", out BsonValue? array) || !array.IsBsonArray ||
+            array.AsBsonArray.Count != 4 || array.AsBsonArray.Any(v => !v.IsInt32 && !v.IsInt64))
+            throw MongoError.Invalid("Backend buildInfo omitted valid version metadata.");
+        BsonDocument reply = (BsonDocument)native.DeepClone();
+        reply["proxyCompatibility"] = new BsonDocument
+        {
+            { "reportedVersionIsSynthetic", false },
+            { "backendWireVersion", BackendWireVersion },
+            { "frontendWireVersion", FrontendWireVersion },
+            { "readOnly", true }
+        };
+        return reply;
+    }
 }

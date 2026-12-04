@@ -10,6 +10,7 @@ public sealed class AuthenticationState
     public Principal? Principal { get; private set; }
     private Principal? _pending;
     private long? _conversation;
+    internal Principal? PendingPrincipal => _pending;
 
     public void Before(string database, BsonDocument command)
     {

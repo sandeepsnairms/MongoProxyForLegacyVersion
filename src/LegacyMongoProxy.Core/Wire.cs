@@ -8,11 +8,14 @@ namespace LegacyMongoProxy;
 
 public sealed record WireFrame(int RequestId, int ResponseTo, int OpCode, byte[] Bytes);
 public sealed record CommandEnvelope(string Database, BsonDocument Command);
+public sealed record QueryBatch(long CursorId, BsonArray Documents, BsonDocument? Error);
 
 public static class Wire
 {
     public const int OpReply = 1;
     public const int OpQuery = 2004;
+    public const int OpGetMore = 2005;
+    public const int OpKillCursors = 2007;
     public const int OpMsg = 2013;
     public const int MaxBsonBytes = 16 * 1024 * 1024;
     public const int MaxDepth = 64;
@@ -126,6 +129,69 @@ public static class Wire
         return bytes;
     }
 
+    public static byte[] CollectionQuery(string ns, BsonDocument query, BsonDocument? projection,
+        int skip, int count, int requestId)
+    {
+        byte[] name = Encoding.UTF8.GetBytes(ns + "\0");
+        byte[] bson = Encode(query);
+        byte[] fields = projection is null ? [] : Encode(projection);
+        byte[] bytes = Header(28 + name.Length + bson.Length + fields.Length, requestId, 0, OpQuery);
+        name.CopyTo(bytes, 20);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(20 + name.Length), skip);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(24 + name.Length), count);
+        bson.CopyTo(bytes, 28 + name.Length);
+        fields.CopyTo(bytes, 28 + name.Length + bson.Length);
+        return bytes;
+    }
+
+    public static byte[] GetMore(string ns, long cursor, int count, int requestId)
+    {
+        byte[] name = Encoding.UTF8.GetBytes(ns + "\0");
+        byte[] bytes = Header(32 + name.Length, requestId, 0, OpGetMore);
+        name.CopyTo(bytes, 20);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(20 + name.Length), count);
+        BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(24 + name.Length), cursor);
+        return bytes;
+    }
+
+    public static byte[] KillCursors(long[] cursors, int requestId)
+    {
+        byte[] bytes = Header(24 + cursors.Length * 8, requestId, 0, OpKillCursors);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(20), cursors.Length);
+        for (int i = 0; i < cursors.Length; i++)
+            BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(24 + i * 8), cursors[i]);
+        return bytes;
+    }
+
+    public static QueryBatch ParseQueryReply(WireFrame frame)
+    {
+        byte[] bytes = frame.Bytes;
+        Require(frame.OpCode == OpReply && bytes.Length >= 36, "Invalid legacy query reply.");
+        int flags = ReadInt(bytes, 16);
+        int count = ReadInt(bytes, 32);
+        Require((flags & ~11) == 0 && ReadInt(bytes, 28) >= 0 &&
+            count >= 0 && count <= (bytes.Length - 36) / 5, "Invalid legacy query reply fields.");
+        long cursor = BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(20));
+        int offset = 36;
+        BsonArray documents = new();
+        for (int i = 0; i < count; i++)
+            documents.Add(ReadDocument(bytes, ref offset, allowDuplicates: true, allowRootDuplicates: true));
+        Require(offset == bytes.Length, "Trailing legacy query reply data.");
+        if ((flags & 1) != 0)
+            return new(0, [], new MongoError(43, "CursorNotFound", "Backend cursor no longer exists.").ToDocument());
+        if ((flags & 2) != 0)
+        {
+            Require(count == 1 && cursor == 0, "Invalid legacy query failure.");
+            BsonDocument error = documents[0].AsBsonDocument;
+            Require(error.Names.Distinct(StringComparer.Ordinal).Count() == error.ElementCount,
+                "Duplicate legacy error fields.");
+            error["ok"] = 0.0;
+            if (error.TryGetValue("$err", out BsonValue? message)) error["errmsg"] = message;
+            return new(0, [], error);
+        }
+        return new(cursor, documents, null);
+    }
+
     public static byte[] Reply(BsonDocument document, int requestId, int responseTo, bool legacy)
     {
         if (!legacy) return Message(document, requestId, responseTo);
@@ -162,7 +228,8 @@ public static class Wire
         return stream.ToArray();
     }
 
-    private static BsonDocument ReadDocument(byte[] bytes, ref int offset, int maximumBytes = MaxBsonBytes, bool allowDuplicates = false)
+    private static BsonDocument ReadDocument(byte[] bytes, ref int offset, int maximumBytes = MaxBsonBytes,
+        bool allowDuplicates = false, bool allowRootDuplicates = false)
     {
         Require(offset + 5 <= bytes.Length, "Truncated BSON.");
         int length = ReadInt(bytes, offset);
@@ -176,7 +243,8 @@ public static class Wire
             stream.Position = 0;
             using BsonBinaryReader reader = new(stream, settings);
             BsonDocument document = BsonSerializer.Deserialize<BsonDocument>(reader, b => b.AllowDuplicateElementNames = allowDuplicates);
-            Require(document.Names.Distinct(StringComparer.Ordinal).Count() == document.ElementCount, "Duplicate command/response fields.");
+            Require(allowRootDuplicates || document.Names.Distinct(StringComparer.Ordinal).Count() == document.ElementCount,
+                "Duplicate command/response fields.");
             Require(stream.Position == length, "BSON length mismatch.");
             offset += length;
             return document;

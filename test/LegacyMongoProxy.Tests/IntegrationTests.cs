@@ -635,10 +635,10 @@ public sealed class IntegrationTests
         if (inventoryId == "S01")
         {
             await using BackendConnection actual = await BackendConnection.ConnectAsync(Options(), default);
-            int minor = actual.Capabilities.BackendWireVersion == 6 ? 6 : 4;
-            Assert.Equal($"3.{minor}.0", result["version"]);
-            Assert.Equal(new BsonArray { 3, minor, 0, 0 }, result["versionArray"]);
-            Assert.True(result["proxyCompatibility"]["reportedVersionIsSynthetic"].AsBoolean);
+            BsonDocument native = await actual.ExecuteAsync("fixture", new BsonDocument("buildInfo", 1), default);
+            Assert.True(Wire.IsOk(native));
+            foreach (BsonElement field in native) Assert.Equal(field.Value, result[field.Name]);
+            Assert.False(result["proxyCompatibility"]["reportedVersionIsSynthetic"].AsBoolean);
             Assert.Equal(Capabilities.FrontendWireVersion, result["proxyCompatibility"]["frontendWireVersion"]);
             Assert.Equal(actual.Capabilities.BackendWireVersion, result["proxyCompatibility"]["backendWireVersion"]);
         }
