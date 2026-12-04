@@ -47,9 +47,15 @@ public sealed class CursorRegistry(ProxyOptions options, ILogger logger)
     public void ForgetKilled(BsonDocument response)
     {
         if (!Wire.IsOk(response)) return;
-        foreach (string field in new[] { "cursorsKilled", "cursorsNotFound" })
+        foreach (string field in new[] { "cursorsKilled", "cursorsNotFound", "cursorsUnknown" })
             if (response.TryGetValue(field, out BsonValue? values) && values.IsBsonArray)
-                foreach (BsonValue value in values.AsBsonArray) _routes.TryRemove(value.ToInt64(), out _);
+                foreach (BsonValue value in values.AsBsonArray)
+                {
+                    long id = value.ToInt64();
+                    if (field != "cursorsUnknown" ||
+                        (_routes.TryGetValue(id, out CursorRoute? route) && route.Backend.Capabilities.BackendWireVersion < 4))
+                        _routes.TryRemove(id, out _);
+                }
     }
 
     public async Task CleanupAsync(BackendConnection backend)

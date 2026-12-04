@@ -277,11 +277,45 @@ public sealed class ValidationTests
         Assert.False(hello.Contains("topologyVersion"));
         Assert.Empty(hello["compression"].AsBsonArray);
         Assert.Equal(new BsonArray { "SCRAM-SHA-1" }, hello["saslSupportedMechs"]);
-        BsonDocument buildInfo = capabilities.FrontendBuildInfo();
-        Assert.Equal(wire == 6 ? "3.6.0" : "3.4.0", buildInfo["version"]);
-        Assert.Equal(new BsonArray { 3, wire == 6 ? 6 : 4, 0, 0 }, buildInfo["versionArray"]);
-        Assert.True(buildInfo["proxyCompatibility"]["reportedVersionIsSynthetic"].AsBoolean);
-        Assert.Equal(wire, buildInfo["proxyCompatibility"]["backendWireVersion"]);
-        Assert.Equal(hello["maxWireVersion"], buildInfo["proxyCompatibility"]["frontendWireVersion"]);
+    }
+
+    [Theory]
+    [InlineData(2, "2.6.12", 2, 6, 12)]
+    [InlineData(3, "3.0.15", 3, 0, 15)]
+    [InlineData(4, "3.2.21", 3, 2, 21)]
+    [InlineData(5, "3.4.24", 3, 4, 24)]
+    [InlineData(6, "3.6.23", 3, 6, 23)]
+    public void BuildInfoPreservesNativeVersionAndBuildMetadata(int wire, string version, int major, int minor, int patch)
+    {
+        Capabilities capabilities = new(wire, Wire.MaxBsonBytes, 32 * 1024 * 1024, 1000);
+        BsonDocument native = new()
+        {
+            { "ok", 1.0 }, { "version", version }, { "versionArray", new BsonArray { major, minor, patch, 0 } },
+            { "gitVersion", "native-build-identifier" }, { "bits", 64 },
+            { "buildEnvironment", new BsonDocument("target_arch", "x86_64") }
+        };
+        BsonDocument reply = capabilities.FrontendBuildInfo(native);
+        foreach (BsonElement field in native) Assert.Equal(field.Value, reply[field.Name]);
+        Assert.False(native.Contains("proxyCompatibility"));
+        Assert.False(reply["proxyCompatibility"]["reportedVersionIsSynthetic"].AsBoolean);
+        Assert.Equal(wire, reply["proxyCompatibility"]["backendWireVersion"]);
+        Assert.Equal(Capabilities.FrontendWireVersion, reply["proxyCompatibility"]["frontendWireVersion"]);
+    }
+
+    [Fact]
+    public void BuildInfoPreservesNativeErrors()
+    {
+        Capabilities capabilities = new(2, Wire.MaxBsonBytes, 32 * 1024 * 1024, 1000);
+        BsonDocument error = new() { { "ok", 0.0 }, { "code", 13 }, { "errmsg", "native authorization failure" } };
+        Assert.Same(error, capabilities.FrontendBuildInfo(error));
+    }
+
+    [Theory]
+    [InlineData("{ok:1}")]
+    [InlineData("{ok:1,version:'2.6.12',versionArray:[2,6,'12',0]}")]
+    public void BuildInfoRejectsMissingOrMalformedNativeVersions(string json)
+    {
+        Capabilities capabilities = new(2, Wire.MaxBsonBytes, 32 * 1024 * 1024, 1000);
+        Assert.Equal(9, Assert.Throws<MongoError>(() => capabilities.FrontendBuildInfo(BsonDocument.Parse(json))).Code);
     }
 }

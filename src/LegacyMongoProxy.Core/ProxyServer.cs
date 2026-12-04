@@ -80,6 +80,7 @@ public sealed class ProxyServer : IAsyncDisposable
             Stream frontend = network;
             BackendConnection? backend = null;
             AuthenticationState authentication = new();
+            using MongoCrBridge bridge = new();
             bool handshaken = false;
             try
             {
@@ -109,7 +110,7 @@ public sealed class ProxyServer : IAsyncDisposable
                             backend?.Capabilities.BackendWireVersion ?? 4);
                         if (!handshaken && !Wire.IsHandshake(name)) throw MongoError.Invalid("A handshake must be the first command.");
                         backend ??= await BackendConnection.ConnectAsync(_options, operation.Token);
-                        response = await DispatchAsync(envelope, name, backend, authentication, operation.Token);
+                        response = await DispatchAsync(envelope, name, backend, authentication, bridge, operation.Token);
                         if (Wire.IsHandshake(name) && Wire.IsOk(response)) handshaken = true;
                     }
                     catch (MongoError error)
@@ -163,36 +164,52 @@ public sealed class ProxyServer : IAsyncDisposable
     }
 
     private async Task<BsonDocument> DispatchAsync(CommandEnvelope envelope, string name, BackendConnection backend,
-        AuthenticationState authentication, CancellationToken token)
+        AuthenticationState authentication, MongoCrBridge bridge, CancellationToken token)
     {
         BsonDocument command = envelope.Command;
         string database = envelope.Database;
-        if (name == "buildInfo") return backend.Capabilities.FrontendBuildInfo();
+        if (_options.MongoCrCredentials.Count != 0 && backend.Capabilities.BackendWireVersion > 3)
+            throw MongoError.Unsupported("configured MONGODB-CR bridging on backends newer than MongoDB 3.0");
+        if (name == "buildInfo")
+            return backend.Capabilities.FrontendBuildInfo(await backend.ExecuteAsync(database, command, token));
         if (name == "listDatabases" && command.Contains("filter") && backend.Capabilities.BackendWireVersion < 5)
-            throw MongoError.Unsupported("listDatabases filter on MongoDB 3.2");
+            throw MongoError.Unsupported("listDatabases filter before MongoDB 3.4");
         if (Wire.IsHandshake(name))
         {
             BsonDocument native = await backend.ExecuteAsync("admin", new BsonDocument("isMaster", 1), token);
             if (!Wire.IsOk(native)) return native;
             Capabilities capabilities = Capabilities.Discover(native, _options.MaxFrameBytes);
             BsonDocument hello = capabilities.FrontendHello(name == "hello", command.Contains("saslSupportedMechs"));
+            if (capabilities.BackendWireVersion == 2 && _options.MongoCrCredentials.Count == 0 &&
+                command.Contains("saslSupportedMechs"))
+                hello["saslSupportedMechs"] = new BsonArray();
             if (command.TryGetValue("speculativeAuthenticate", out BsonValue? speculative))
             {
                 BsonDocument auth = (BsonDocument)speculative.AsBsonDocument.DeepClone();
                 string authDb = auth["db"].AsString;
                 auth.Remove("db");
                 if (auth["mechanism"] == "SCRAM-SHA-1")
-                    hello["speculativeAuthenticate"] = await DispatchAsync(new(authDb, auth), "saslStart", backend, authentication, token);
+                {
+                    BsonDocument reply = await DispatchAsync(new(authDb, auth), "saslStart", backend, authentication, bridge, token);
+                    // Failed speculative authentication is omitted so the driver performs explicit authentication.
+                    if (Wire.IsOk(reply)) hello["speculativeAuthenticate"] = reply;
+                }
             }
             return hello;
         }
         if (name is "saslStart" or "saslContinue")
         {
             authentication.Before(database, command);
-            BsonDocument reply = await backend.ExecuteAsync(database, command, token);
+            if (backend.Capabilities.BackendWireVersion == 2 && _options.MongoCrCredentials.Count == 0)
+                throw MongoError.Unsupported("SCRAM forwarding to MongoDB 2.6; configure MongoCrCredentials for authenticated access");
+            BsonDocument reply = _options.MongoCrCredentials.Count != 0
+                ? await bridge.ExecuteAsync(command, authentication.PendingPrincipal!, _options, backend, token)
+                : await backend.ExecuteAsync(database, command, token);
             authentication.After(reply);
             return reply;
         }
+        if (_options.MongoCrCredentials.Count != 0 && authentication.Principal is null && name != "ping")
+            throw new MongoError(13, "Unauthorized", "Authenticate to the gateway before accessing the backend.");
         if (name == "getMore")
         {
             long id = command[name].ToInt64();

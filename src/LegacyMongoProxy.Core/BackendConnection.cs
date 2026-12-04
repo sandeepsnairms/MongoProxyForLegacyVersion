@@ -13,6 +13,7 @@ public sealed class BackendConnection : IAsyncDisposable
     private bool _disposed;
     private bool _broken;
     private volatile bool _closing;
+    private readonly LegacyReadTransport _legacyReads = new();
     public Capabilities Capabilities { get; private set; } = null!;
 
     private BackendConnection(Stream stream, ProxyOptions options) => (_stream, _options) = (stream, options);
@@ -63,7 +64,13 @@ public sealed class BackendConnection : IAsyncDisposable
             BsonDocument reply;
             try
             {
-                reply = await ExchangeCoreAsync(database, command, Capabilities.BackendWireVersion < 6, timeout.Token);
+                string name = command.GetElement(0).Name;
+                reply = Capabilities.BackendWireVersion < 4 &&
+                    name is "find" or "aggregate" or "getMore" or "killCursors" or "listCollections" or "listIndexes"
+                    ? await _legacyReads.ExecuteAsync(database, command, Capabilities.BackendWireVersion,
+                        ExchangeFrameAsync, () => Interlocked.Increment(ref _requestId),
+                        (db, cmd, ct) => ExchangeCoreAsync(db, cmd, true, ct), timeout.Token)
+                    : await ExchangeCoreAsync(database, command, Capabilities.BackendWireVersion < 6, timeout.Token);
             }
             catch
             {
@@ -92,13 +99,22 @@ public sealed class BackendConnection : IAsyncDisposable
         if (legacy) translated.Remove("$db");
         else translated["$db"] = database;
         byte[] request = legacy ? Wire.Query(database, translated, id) : Wire.Message(translated, id);
+        WireFrame reply = (await ExchangeFrameAsync(request, true, token))!;
+        if (reply.OpCode != (legacy ? Wire.OpReply : Wire.OpMsg))
+            throw MongoError.Invalid("Backend response correlation/opcode mismatch.");
+        return Wire.ParseReply(reply);
+    }
+
+    private async Task<WireFrame?> ExchangeFrameAsync(byte[] request, bool expectsReply, CancellationToken token)
+    {
         int maxBytes = Capabilities?.MaxMessageBytes ?? _options.MaxFrameBytes;
         if (request.Length > maxBytes) throw MongoError.Invalid("Command exceeds backend message limit.");
         await _stream.WriteAsync(request, token);
+        if (!expectsReply) return null;
         WireFrame reply = await Wire.ReadAsync(_stream, maxBytes, token) ?? throw new EndOfStreamException("Backend disconnected.");
-        if (reply.ResponseTo != id || reply.OpCode != (legacy ? Wire.OpReply : Wire.OpMsg))
+        if (reply.ResponseTo != System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(request.AsSpan(4)))
             throw MongoError.Invalid("Backend response correlation/opcode mismatch.");
-        return Wire.ParseReply(reply);
+        return reply;
     }
 
     public async ValueTask DisposeAsync()

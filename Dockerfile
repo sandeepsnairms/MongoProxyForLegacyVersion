@@ -15,6 +15,16 @@ FROM build AS tests
 RUN dotnet build test/LegacyMongoProxy.Tests/LegacyMongoProxy.Tests.csproj --no-restore
 ENTRYPOINT ["dotnet", "test", "test/LegacyMongoProxy.Tests/LegacyMongoProxy.Tests.csproj", "--no-build", "--logger", "console;verbosity=normal"]
 
+FROM build AS smoke-build
+COPY tools/ContainerSmoke/ tools/ContainerSmoke/
+RUN dotnet publish tools/ContainerSmoke/ContainerSmoke.csproj -c Release -o /smoke
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS smoke
+WORKDIR /smoke
+COPY --from=smoke-build /smoke .
+USER $APP_UID
+ENTRYPOINT ["dotnet", "ContainerSmoke.dll"]
+
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
 COPY --from=build /app .
