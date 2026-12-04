@@ -30,6 +30,8 @@ successful connection alone does not establish end-to-end migration compatibilit
 
 ### Online migration: baseline copy plus a separate delta job
 
+![Online migration pipeline from legacy MongoDB to Azure DocumentDB using a read-only baseline proxy and a separate dual-write and delta synchronization path](legacy-mongodb-to-azure-documentdb-migration-pipeline.png)
+
 Legacy sources may have no change streams, or capabilities too limited for a modern
 migration tool. **This read-only proxy does not provide change streams, even for 3.6.**
 Use it for the baseline copy, and use the separate
